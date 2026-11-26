@@ -419,7 +419,7 @@ case "doctor":
     // The one check that matters most: is the app sampling? It fails after 10 minutes without a sample.
     if let age = Track.lastSampleAge(paths: paths) {
         let ok = age <= Track.staleAfter
-        line(ok, "newest sample \(Format.span(seconds: age)) ago" + (ok ? "" : "; the app is not sampling (the limit is \(Int(Track.staleAfter / 60)) min)"))
+        line(ok, "newest sample \(Format.span(seconds: age)) ago" + (ok ? "" : ", more than \(Int(Track.staleAfter / 60)) min: the app is not sampling"))
     } else {
         line(false, "no sample yet in \(paths.dir.path); is the Headroom app running?")
     }
