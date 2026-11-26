@@ -36,6 +36,7 @@ Headroom takes a sample every 20 seconds, and every 5 seconds while memory is hi
 - Swap used from `vm.swapusage`, compressed memory from `host_statistics64` and total memory from `hw.memsize`.
 - The physical footprint of every process from `proc_pid_rusage` (`RUSAGE_INFO_V4`, `ri_phys_footprint`). This is the number Activity Monitor shows. The same call gives its CPU time, `ri_user_time` plus `ri_system_time`.
 - The parent pid, process group, path, start time and working directory of each process from libproc, and for a process whose parent is launchd, whether launchd started it or adopted it.
+- The system's open files and its limit from `kern.num_files` and `kern.maxfiles`, the open descriptors of each of your processes from `proc_pidinfo` (`PROC_PIDLISTFDS`), and free disk on `/System/Volumes/Data` from `statfs` (see [Open files and disk](#open-files-and-disk)).
 
 Headroom builds the process tree from the parent pids and attributes memory to two agent apps.
 
@@ -75,6 +76,22 @@ The agents' lines measure the agents' work: everything in an app's total except 
 The settings window changes every line, the sampling and the age at which leftovers are listed. Settings are stored in `~/Library/Application Support/Headroom/settings.json`, so the CLI uses the same lines as the app.
 
 Headroom posts a notification each time the level gets worse, naming the largest sessions and processes. While the level stays at warning or critical, the notification repeats every 5 minutes. When the level returns to ok for three samples in a row, Headroom posts a recovery note. While the level is at warning or critical, it also posts a notification each time a single process crosses another 16 GB step; with memory to spare, a big process is nothing to act on, so it stays quiet. Clicking a notification opens the menu bar window. When macOS does not let Headroom post its own notifications, Headroom posts the same text as a banner through osascript.
+
+## Open files and disk
+
+On 2026-11-26 the Mac's file table filled from about 05:20Z. Once it is full, every `open()` on the Mac fails with ENFILE, and the Mac rebooted at 05:34Z. Nothing had recorded which processes held the files. Headroom now records it at every sample:
+
+- the system's open files and `kern.maxfiles`, and how many processes run;
+- the five processes with the most open descriptors, each with its pid, command, working directory and, when the `job` launcher started it, its job from the registry in `~/.local/state/agent-jobs` (read only, and only when that folder exists);
+- free and total space on the data volume, as `df -h /System/Volumes/Data` shows them.
+
+Only your own processes' descriptors can be read, so a root daemon never shows among the five, but the system's total counts every file. A count is of descriptors, so a file shared by a parent and its children counts once in the total and once in each process.
+
+Headroom posts a notification when open files reach 60 percent of `kern.maxfiles`, naming the three largest holders, and again every 5 minutes while they stay there. It posts one when free disk falls under 60 GB, and again every 6 hours while it stays under. Each line counts as cleared after three samples on the safe side. `filesAlertPercent` and `diskAlertGB` in `settings.json` move the lines; the Settings window does not show them. Both are notices only: nothing in Headroom blocks, holds back or stops work because of files or disk, and it writes no flag file for other tools to check.
+
+Every read behind these numbers is a sysctl, `statfs` or libproc call, and none needs a file descriptor, so sampling goes on when the file table is full. The record goes on too: the app keeps today's file of minutes and `hours.jsonl` open and writes through those descriptors (see [The record](#the-record)). `state.json`, `history.jsonl` and the log need a new descriptor for each write, so they stop until files free up.
+
+`headroom status` prints the open files, the disk and the five holders, and `headroom doctor` prints the same from a direct sample.
 
 ## Restarting a session
 
@@ -118,9 +135,12 @@ Every sample folds into the minute it falls in. When a minute ends, Headroom wri
 - for the agents, Claude, Codex, the Mac's memory in use and free memory: the lowest, average and highest value, written as `[min, avg, max]`;
 - the most swap and compressed memory, and the Mac's total memory;
 - the worst level, and the minutes with samples, at warning and at critical (a minute counts once, at its worst level);
-- when the agents' total peaked, and the three largest sessions and processes at that moment.
+- when the agents' total peaked, and the three largest sessions and processes at that moment;
+- since 2.3, the system's open files as `[min, avg, max]` with `maxFiles`, the number of processes, free disk in GB, and the five processes holding the most files when open files peaked (`fileHolders`).
 
-Minutes are kept for 90 days and hours for good. A minute's line is about 600 bytes, so a day of minutes is under 1 MB and a year of hours about 5 MB. When the Mac sleeps or Headroom is not running, nothing is written and nothing is filled in, so gaps show as gaps. After a quit or a crash, the next start writes any hour it missed from the minutes on disk.
+Minutes are kept for 90 days and hours for good. A minute's line is about 1.2 KB, so a day of minutes is under 2 MB and a year of hours about 10 MB. When the Mac sleeps or Headroom is not running, nothing is written and nothing is filled in, so gaps show as gaps. After a quit or a crash, the next start writes any hour it missed from the minutes on disk.
+
+The app opens today's file and `hours.jsonl` at start and keeps both open, so the record is written even when no new file can be opened. Each day's file is opened when that day's first minute closes; if that open fails, the minute goes into the file still open, where it keeps its own time.
 
 The first start of version 2 also builds the record's first days from version 1's log: version 1 wrote a summary of every sample to `events.jsonl` and `events.1.jsonl`, with the totals, free memory, swap, the advice and the three largest sessions and processes. Those samples become minutes and hours before the record's first minute, with hold read as warning, once; `history/.imported-v1` marks it done.
 
@@ -161,7 +181,7 @@ headroom history 7d             # any range: 1h, 6h, 24h, 7d, 30d, 90d, all, or 
 headroom days 30d               # one row per day
 headroom episodes 7d            # each stretch at warning or critical
 headroom events --follow        # the app's log: starts, alerts, pressure changes, kills and settings
-headroom doctor                 # the app's state file, the record's files and a direct sample
+headroom doctor                 # the newest sample's age, the record's files and a direct sample; exits 1 when the newest sample is over 10 minutes old
 ```
 
 `history`, `days` and `episodes` take `--json` and print the rollups.
@@ -181,6 +201,8 @@ Version 2 removes everything that agents talked to: the local HTTP API on port 7
 
 Version 1's files stay in `~/Library/Application Support/Headroom` until they are deleted by hand: `token`, `guard.json`, `guard-state.json`, `hook-warned.json`, `sessions.json`, `sessions-scan.json`, `sessions-history.jsonl`, `recovery/` and `rescues/`. The record starts with version 2; version 1 kept only the last 60 minutes.
 
+Version 2.3 adds `snapshot.machine` to `state.json`: `openFiles`, `maxFiles`, `diskFreeGB`, `diskTotalGB` and `holders`. A state file without it still loads.
+
 In `state.json`, version 3 replaces `advice` (ok, hold, critical) with `level` (ok, warning, critical) and drops `pendingRequests` and `notes`. Version 2.2 adds `snapshot.leftovers`; a state file without it reads as one with no leftovers.
 
 ## Install
@@ -190,6 +212,12 @@ Headroom needs macOS 14 or later and Swift 6. The build script builds in release
 ```sh
 scripts/build-app.sh
 ```
+
+### Keeping it running
+
+`scripts/launch-agent.sh install` writes `~/Library/LaunchAgents/com.kevinliu.headroom.plist` and loads it. launchd then starts Headroom at login and starts it again whenever it quits or crashes, within 10 seconds, so the record has no gap nobody chose. Quit Headroom then relaunches it; `scripts/launch-agent.sh uninstall` unloads the agent and deletes the plist. `scripts/launch-agent.sh plist` prints the plist without installing it. launchd stops the app with SIGTERM, which Headroom handles like Quit, so the open minute is written. With the agent loaded, `scripts/build-app.sh` unloads it before it installs and loads it again after.
+
+One app writes one record: a lock on `app.lock` in Headroom's folder keeps a second copy from starting. The copy launchd starts waits for the lock; any other copy leaves.
 
 `scripts/build-app.sh --no-launch` installs without launching. `scripts/build-app.sh --no-install` only assembles `build/Headroom.app`. Launch at login stays off until it is turned on in the menu bar window. `Headroom --background` starts in the menu bar without opening the window.
 
@@ -219,7 +247,7 @@ When a window first appears, macOS charges the process for the window's graphics
 
 ## Privacy
 
-Everything stays on the Mac, and Headroom makes no network requests and listens on no port. The state, the settings, the record and the log are files in `~/Library/Application Support/Headroom` that only the person's account can read. Headroom reads process paths, the arguments of interpreters such as node and python and of `codex` processes, the working directories of agent sessions and of the Codex app server's direct children, the arguments, working directory and original parent of each of your processes that launchd adopted, and the `Info.plist` of app bundles named ChatGPT or Codex to find the Codex app. The record holds session folder names and process names with their memory; the log holds alerts, which name the same, and kills, which name the program, the folder's name and the pids. Neither holds file contents or command lines. `state.json` holds each leftover's shortened command and its folder, and is replaced at every sample. For a session with a restart note, Headroom reads the end of its conversation file under `~/.claude/projects` to tell whether a restart would lose anything, and keeps nothing from it.
+Everything stays on the Mac, and Headroom makes no network requests and listens on no port. The record also holds, for the five processes with the most open files, their command (shortened), their working directory and their job's purpose from the job registry. The state, the settings, the record and the log are files in `~/Library/Application Support/Headroom` that only the person's account can read. Headroom reads process paths, the arguments of interpreters such as node and python and of `codex` processes, the working directories of agent sessions and of the Codex app server's direct children, the arguments, working directory and original parent of each of your processes that launchd adopted, and the `Info.plist` of app bundles named ChatGPT or Codex to find the Codex app. The record holds session folder names and process names with their memory; the log holds alerts, which name the same, and kills, which name the program, the folder's name and the pids. Neither holds file contents or command lines. `state.json` holds each leftover's shortened command and its folder, and is replaced at every sample. For a session with a restart note, Headroom reads the end of its conversation file under `~/.claude/projects` to tell whether a restart would lose anything, and keeps nothing from it.
 
 ## License
 
