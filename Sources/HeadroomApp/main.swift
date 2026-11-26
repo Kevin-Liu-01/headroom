@@ -123,9 +123,28 @@ if let i = args.firstIndex(of: "--render") {
     exit(MainActor.assumeIsolated { renderScreenshots(to: dir, demo: args.contains("--demo"), checksDir: checks) })
 }
 
+/// One app writes the record of a folder. The lock is held for the life of the process and released by the kernel
+/// when it ends. Started by its LaunchAgent (`--agent`), Headroom waits for an app started another way to quit;
+/// started any other way while one runs, it leaves.
+func holdSingleInstanceLock(agent: Bool) {
+    let paths = Paths()
+    paths.ensureDir()
+    let fd = open(paths.dir.appendingPathComponent("app.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { return }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 { return }
+    guard agent else {
+        FileHandle.standardError.write(Data("Headroom is already running for \(paths.dir.path).\n".utf8))
+        exit(0)
+    }
+    _ = flock(fd, LOCK_EX)
+}
+
+let snapshotRun = args.contains("--snapshot-window") || args.contains("--snapshot-app")
+if !snapshotRun { holdSingleInstanceLock(agent: args.contains("--agent")) }
+
 let app = NSApplication.shared
 let controller = AppController()
-controller.background = args.contains("--background")
+controller.background = args.contains("--background") || args.contains("--agent")
 if let i = args.firstIndex(of: "--snapshot-window"), i + 1 < args.count {
     // For checking the live menu bar window: opens it after the first sample, writes it to a PNG and exits.
     controller.snapshotPath = args[i + 1]

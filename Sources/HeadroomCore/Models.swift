@@ -21,10 +21,12 @@ public struct Proc: Codable, Equatable, Sendable {
     /// false when launchd started it itself, as an app or a launch agent. Nil when unknown or when its parent is not
     /// launchd.
     public var adopted: Bool?
+    /// Open file descriptors. Nil when unreadable, such as another user's process.
+    public var fds: Int?
 
     public init(pid: Int32, ppid: Int32, name: String, path: String, startTime: Double = 0,
                 footprint: UInt64, cwd: String? = nil, args: [String]? = nil, stopped: Bool = false, uid: UInt32 = 0,
-                cpuSeconds: Double? = nil, pgid: Int32 = 0, adopted: Bool? = nil) {
+                cpuSeconds: Double? = nil, pgid: Int32 = 0, adopted: Bool? = nil, fds: Int? = nil) {
         self.pid = pid
         self.ppid = ppid
         self.name = name
@@ -38,6 +40,7 @@ public struct Proc: Codable, Equatable, Sendable {
         self.cpuSeconds = cpuSeconds
         self.pgid = pgid
         self.adopted = adopted
+        self.fds = fds
     }
 
     public var gb: Double { Double(footprint) / 1_073_741_824 }
@@ -379,10 +382,13 @@ public struct Snapshot: Codable, Equatable, Sendable {
     public var processCount: Int
     /// Processes whose footprint could not be read (other users, mostly root).
     public var unreadableCount: Int
+    /// Open files, disk space and the processes holding the most files (Machine.swift). Nil in a state.json
+    /// written before 2.3.
+    public var machine: MachineStats?
 
     public init(time: Date, system: SystemStats, claude: AgentTotal, codex: AgentTotal = .zero, agents: AgentTotal? = nil,
                 sessions: [AgentSession] = [], heavyJobs: [HeavyJob] = [], leftovers: [Leftover] = [], apps: [AppTotal] = [],
-                largest: [ProcSummary] = [], processCount: Int = 0, unreadableCount: Int = 0) {
+                largest: [ProcSummary] = [], processCount: Int = 0, unreadableCount: Int = 0, machine: MachineStats? = nil) {
         self.time = time
         self.system = system
         self.claude = claude
@@ -396,6 +402,7 @@ public struct Snapshot: Codable, Equatable, Sendable {
         self.largest = largest
         self.processCount = processCount
         self.unreadableCount = unreadableCount
+        self.machine = machine
     }
 
     /// A state.json written before 2.2 has no leftovers; it still loads, with none.
@@ -413,6 +420,7 @@ public struct Snapshot: Codable, Equatable, Sendable {
         largest = try c.decode([ProcSummary].self, forKey: .largest)
         processCount = try c.decode(Int.self, forKey: .processCount)
         unreadableCount = try c.decode(Int.self, forKey: .unreadableCount)
+        machine = try c.decodeIfPresent(MachineStats.self, forKey: .machine)
     }
 
     public func total(_ app: AgentApp) -> AgentTotal {
@@ -460,6 +468,11 @@ public struct Thresholds: Codable, Equatable, Sendable {
     public var restartIdleSessions = true
     /// The windows list a leftover once its top process is this many minutes old.
     public var leftoverMinutes: Double = Leftovers.defaultMinutes
+    /// A notification when the system's open files pass this percentage of kern.maxfiles. At 100 every open() on
+    /// the Mac fails, which rebooted it on 2026-11-26.
+    public var filesAlertPercent: Double = 60
+    /// A notification when the data volume has less than this many GB free.
+    public var diskAlertGB: Double = 60
 
     public init() {}
 
@@ -484,6 +497,8 @@ public struct Thresholds: Codable, Equatable, Sendable {
         lowSampleSeconds = value(.lowSampleSeconds, d.lowSampleSeconds)
         repeatMinutes = value(.repeatMinutes, d.repeatMinutes)
         leftoverMinutes = value(.leftoverMinutes, d.leftoverMinutes)
+        filesAlertPercent = value(.filesAlertPercent, d.filesAlertPercent)
+        diskAlertGB = value(.diskAlertGB, d.diskAlertGB)
         // The switch for Headroom's one action on another process: present but unreadable means off, never on.
         restartIdleSessions = c.contains(.restartIdleSessions) ? ((try? c.decode(Bool.self, forKey: .restartIdleSessions)) ?? false) : d.restartIdleSessions
     }
@@ -525,6 +540,8 @@ public struct Thresholds: Codable, Equatable, Sendable {
         t.repeatMinutes = max(1, t.repeatMinutes)
         // From one minute to a week.
         t.leftoverMinutes = min(10_080, max(1, t.leftoverMinutes))
+        t.filesAlertPercent = min(100, max(1, t.filesAlertPercent))
+        t.diskAlertGB = max(0, t.diskAlertGB)
         return t
     }
 

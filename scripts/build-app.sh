@@ -16,7 +16,7 @@ for arg in "$@"; do
   esac
 done
 
-VERSION="2.2.0"
+VERSION="2.3.0"
 echo "==> swift build -c release"
 swift build -c release
 BIN="$(swift build -c release --show-bin-path)"
@@ -68,8 +68,15 @@ echo "==> signing ad hoc"
 codesign --force --sign "${HEADROOM_SIGN_IDENTITY:--}" --identifier com.kevinliu.headroom "$APP"
 codesign --verify --strict "$APP"
 
+AGENT="gui/$(id -u)/com.kevinliu.headroom"
+AGENT_PLIST="$HOME/Library/LaunchAgents/com.kevinliu.headroom.plist"
 if [ "$INSTALL" = 1 ]; then
   echo "==> installing"
+  # With the LaunchAgent loaded, launchd would start the old app again at once: unload it first. bootout sends
+  # SIGTERM, which the app handles like Quit.
+  if launchctl print "$AGENT" >/dev/null 2>&1; then
+    launchctl bootout "$AGENT" 2>/dev/null || true
+  fi
   # Quit the running app the way the person would, so it writes its last minute to the record.
   if pgrep -x Headroom >/dev/null; then
     osascript -e 'tell application id "com.kevinliu.headroom" to quit' >/dev/null 2>&1 || true
@@ -93,7 +100,10 @@ if [ "$INSTALL" = 1 ]; then
   echo "    $HOME/.local/bin/headroom"
 fi
 
-if [ "$LAUNCH" = 1 ]; then
+if [ "$INSTALL" = 1 ] && [ -f "$AGENT_PLIST" ]; then
+  echo "==> starting the LaunchAgent"
+  launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
+elif [ "$LAUNCH" = 1 ]; then
   echo "==> launching"
   open "$HOME/Applications/Headroom.app"
 fi

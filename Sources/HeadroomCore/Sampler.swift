@@ -19,6 +19,8 @@ public final class Sampler: @unchecked Sendable {
     }
 
     private var cache: [Int32: Cached] = [:]
+    /// Reused for every process's descriptor list.
+    private var fdBuffer: [proc_fdinfo] = []
     private let lock = NSLock()
     private let myUid = getuid()
     private let home = NSHomeDirectory()
@@ -69,10 +71,12 @@ public final class Sampler: @unchecked Sendable {
                 entry.adoptedRead = true
             }
             let use = SystemProbe.usage(pid)
+            // Descriptors of the person's processes; other users' cannot be read.
+            let fds = mine ? SystemProbe.descriptorCount(pid, buffer: &fdBuffer) : nil
             var proc = Proc(pid: pid, ppid: info.ppid, name: name, path: entry.path, startTime: info.startTime,
                             footprint: use?.footprint ?? 0, cwd: nil, args: entry.args,
                             stopped: info.stopped, uid: info.uid, cpuSeconds: use?.cpuSeconds,
-                            pgid: info.pgid, adopted: info.ppid == 1 ? entry.adopted : nil)
+                            pgid: info.pgid, adopted: info.ppid == 1 ? entry.adopted : nil, fds: fds)
             if mine, entry.session == nil { entry.session = Attribution.sessionApp(proc) != nil }
             if mine, entry.session == true || orphan {
                 // A session's or a leftover's directory rarely changes; read it at most once a minute.
@@ -115,7 +119,29 @@ public final class Sampler: @unchecked Sendable {
         -> (snapshot: Snapshot, procs: [Proc]) {
         let system = SystemProbe.systemStats()
         let procs = readProcesses()
-        return (Sampler.snapshot(procs: procs, system: system, time: now, skipped: lastSkipped, leftoverAge: leftoverAge), procs)
+        var snap = Sampler.snapshot(procs: procs, system: system, time: now, skipped: lastSkipped, leftoverAge: leftoverAge)
+        snap.machine = machine(procs)
+        return (snap, procs)
+    }
+
+    /// Open files, disk space and the top holders of files, with each holder's command, folder and job. Every read
+    /// here is a sysctl, statfs or libproc call, which need no descriptor, so it still works when the file table is
+    /// full; only the job registry needs one, and its owners are left out then.
+    func machine(_ procs: [Proc], registry: URL = JobRegistry.defaultDir) -> MachineStats {
+        let files = SystemProbe.openFiles()
+        let disk = SystemProbe.disk()
+        let top = MachineStats.topHolders(procs)
+        let rows = top.isEmpty ? [] : JobRegistry.read(dir: registry)
+        let byPid = rows.isEmpty ? [:] : Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+        let holders = top.map { p -> FileHolder in
+            var p = p
+            if p.args == nil { p.args = SystemProbe.args(p.pid, maxLength: 200) }
+            let cwd = p.cwd ?? SystemProbe.cwd(p.pid)
+            return FileHolder(pid: p.pid, command: Leftovers.command(p, maxLength: 80), fds: p.fds ?? 0,
+                              cwd: cwd.map(Format.shortPath), owner: JobRegistry.owner(of: p.pid, byPid: byPid, rows: rows)?.label)
+        }
+        return MachineStats(openFiles: files.open, maxFiles: files.max, diskFreeGB: disk.freeGB, diskTotalGB: disk.totalGB,
+                            holders: holders)
     }
 
     /// Builds a snapshot from processes and system numbers. Pure, so tests can call it.

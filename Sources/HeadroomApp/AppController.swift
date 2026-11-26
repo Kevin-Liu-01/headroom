@@ -17,6 +17,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, UN
     let historyModel = HistoryModel()
     var thresholds = Thresholds.defaults
     var engine = AlertEngine()
+    var machineAlerts = MachineAlerts()
+    /// launchd stops a LaunchAgent with SIGTERM; it quits the way the Quit button does, so the open minute is written.
+    var termSource: DispatchSourceSignal?
     var statusItem: NSStatusItem!
     /// The menu bar window exists only while it is open, so a closed window costs no memory and no drawing.
     var panel: MenuPanel?
@@ -76,6 +79,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, UN
             .sink { [weak self] _ in DispatchQueue.main.async { self?.reloadHistory() } }
             .store(in: &subscriptions)
         startPressureSource()
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler { NSApp.terminate(nil) }
+        term.resume()
+        termSource = term
         model.launchAtLogin = SMAppService.mainApp.status == .enabled
         sampleNow()
         schedule(interval)
@@ -493,7 +501,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, UN
             }
             return
         }
-        for alert in engine.step(doc, evaluation: e, now: doc.updatedAt) {
+        for alert in engine.step(doc, evaluation: e, now: doc.updatedAt) + machineAlerts.step(doc.snapshot.machine, thresholds, now: doc.updatedAt) {
             notify(alert)
         }
         if minuteClosed, mainWindow?.isVisible == true || panel?.isVisible == true { reloadHistory() }

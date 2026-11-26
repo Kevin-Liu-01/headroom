@@ -63,6 +63,40 @@ public enum SystemProbe {
             pressure: pressure())
     }
 
+    // MARK: Files and disk
+
+    /// Open files in the whole system and the system's limit, from kern.num_files and kern.maxfiles. When the first
+    /// reaches the second, every open() on the Mac fails with ENFILE. Both are sysctls, which need no descriptor.
+    public static func openFiles() -> (open: Int, max: Int) {
+        (sysctlInt("kern.num_files") ?? 0, sysctlInt("kern.maxfiles") ?? 0)
+    }
+
+    /// Free and total space of the volume that holds the person's data, as `df` reports them. statfs needs no
+    /// descriptor either.
+    public static func disk(_ volume: String = "/System/Volumes/Data") -> (freeGB: Double, totalGB: Double) {
+        var s = statfs()
+        guard statfs(volume, &s) == 0 || statfs("/", &s) == 0 else { return (0, 0) }
+        let block = Double(s.f_bsize)
+        return (Format.round2(Double(s.f_bavail) * block / gib), Format.round2(Double(s.f_blocks) * block / gib))
+    }
+
+    /// The number of open descriptors of a process, from PROC_PIDLISTFDS, or nil when it cannot be read (another
+    /// user's process). `buffer` is reused across calls and grows when a process has more descriptors than it holds.
+    public static func descriptorCount(_ pid: Int32, buffer: inout [proc_fdinfo]) -> Int? {
+        let entry = MemoryLayout<proc_fdinfo>.stride
+        if buffer.isEmpty { buffer = [proc_fdinfo](repeating: proc_fdinfo(), count: 4096) }
+        while true {
+            let capacity = buffer.count
+            let n = buffer.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+            // libproc answers 0 for an error, and for the rare process with no descriptors.
+            guard n > 0 else { return nil }
+            let count = Int(n) / entry
+            // A full buffer may have cut the list short: grow it and read again.
+            if count < capacity || capacity >= 1 << 20 { return count }
+            buffer = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity * 4)
+        }
+    }
+
     // MARK: libproc
 
     public static func allPids() -> [Int32] {

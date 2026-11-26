@@ -91,6 +91,14 @@ public struct Rollup: Codable, Equatable, Sendable, Identifiable {
     public var peakT: Double
     public var sessions: [Holder]
     public var processes: [Holder]
+    /// The system's open files and its limit, the number of processes, and free disk in GB. Nil in records written
+    /// before 2.3.
+    public var files: Span?
+    public var maxFiles: Int?
+    public var procs: Span?
+    public var disk: Span?
+    /// The processes holding the most files when open files peaked.
+    public var fileHolders: [FileHolder]?
 
     public var id: Double { t }
     public var time: Date { Date(timeIntervalSince1970: t) }
@@ -118,6 +126,13 @@ public struct Rollup: Codable, Equatable, Sendable, Identifiable {
         peakT = now.rounded()
         sessions = s.sessions.prefix(3).map { Holder(name: $0.label, gb: $0.totalGB, app: $0.app) }
         processes = s.largest.prefix(3).map { Holder(name: $0.name, gb: $0.gb, app: $0.app, session: $0.session) }
+        procs = Span(Double(s.processCount))
+        if let m = s.machine {
+            files = Span(Double(m.openFiles))
+            maxFiles = m.maxFiles
+            disk = Span(m.diskFreeGB)
+            fileHolders = m.holders
+        }
     }
 
     public init(t: Double, seconds: Double, n: Int, agents: Span, claude: Span, codex: Span, used: Span, free: Span,
@@ -150,6 +165,11 @@ public struct Rollup: Codable, Equatable, Sendable, Identifiable {
             sessions = o.sessions
             processes = o.processes
         }
+        if let of = o.files, files == nil || of.max > files!.max { fileHolders = o.fileHolders }
+        files = Rollup.merge(files, o.files, n, o.n)
+        procs = Rollup.merge(procs, o.procs, n, o.n)
+        disk = Rollup.merge(disk, o.disk, n, o.n)
+        if let m = o.maxFiles { maxFiles = max(maxFiles ?? 0, m) }
         agents = agents.merged(o.agents, n, o.n)
         claude = claude.merged(o.claude, n, o.n)
         codex = codex.merged(o.codex, n, o.n)
@@ -163,6 +183,13 @@ public struct Rollup: Codable, Equatable, Sendable, Identifiable {
         minutes += o.minutes
         warningMinutes += o.warningMinutes
         criticalMinutes += o.criticalMinutes
+    }
+
+    /// Two optional spans merged; either alone stands.
+    static func merge(_ a: Span?, _ b: Span?, _ n: Int, _ m: Int) -> Span? {
+        guard let a else { return b }
+        guard let b else { return a }
+        return a.merged(b, n, m)
     }
 
     /// A finished minute counts once at its worst level.
@@ -225,8 +252,21 @@ public enum Track {
 
     static func append(_ rollups: [Rollup], to url: URL, paths: Paths) {
         guard !rollups.isEmpty else { return }
+        let fd = openForAppend(url, paths: paths)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        write(lines(rollups), to: fd)
+    }
+
+    /// Opens a file of the record for appending, creating the folder and the file as needed. -1 when it cannot.
+    static func openForAppend(_ url: URL, paths: Paths) -> Int32 {
         paths.ensureDir()
         try? FileManager.default.createDirectory(at: paths.track, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+    }
+
+    /// One JSON line per rollup.
+    static func lines(_ rollups: [Rollup]) -> Data {
         let e = JSONEncoder()
         e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var data = Data()
@@ -235,10 +275,21 @@ public enum Track {
             data.append(line)
             data.append(0x0A)
         }
-        let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-        _ = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        return data
+    }
+
+    /// Writes all of `data`, or as much as the file takes. Returns false when a write fails.
+    @discardableResult
+    static func write(_ data: Data, to fd: Int32) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
+            var off = 0
+            while off < raw.count {
+                let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
+                if n < 0 { if errno == EINTR { continue }; return false }
+                off += n
+            }
+            return true
+        }
     }
 
     /// Sorts by time and folds rollups that share a start, such as a minute written twice across a restart.
@@ -329,6 +380,30 @@ public enum Track {
         let bucket = steps.first { $0 >= base && $0 >= want } ?? 604_800
         return bucket == base ? raw : rollUp(raw, seconds: bucket)
     }
+
+    /// The end of the newest minute the record holds: a sample came at least this late. Reads the tail of the newest
+    /// day's file only.
+    public static func lastMinuteEnd(paths: Paths) -> Double? {
+        guard let d = minuteDays(paths: paths).last, let h = try? FileHandle(forReadingFrom: paths.minutes(day: d)) else { return nil }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        guard size > 0 else { return nil }
+        try? h.seek(toOffset: size > 16_384 ? size - 16_384 : 0)
+        guard let tail = try? h.readToEnd() else { return nil }
+        return decodeLines(tail).map(\.end).max()
+    }
+
+    /// The age of the newest sample, from state.json, which the app writes at every sample, and from the record, which
+    /// it writes through descriptors it keeps open even when state.json cannot be written. Nil when neither exists.
+    public static func lastSampleAge(paths: Paths, now: Date = Date()) -> TimeInterval? {
+        let state = (try? FileManager.default.attributesOfItem(atPath: paths.state.path)[.modificationDate] as? Date)?.timeIntervalSince1970
+        let times = [state, lastMinuteEnd(paths: paths)].compactMap { $0 }
+        guard let last = times.max() else { return nil }
+        return now.timeIntervalSince1970 - last
+    }
+
+    /// `headroom doctor` fails when the newest sample is older than this: Headroom is not running, or not sampling.
+    public static let staleAfter: TimeInterval = 10 * 60
 
     /// The earliest time the record holds.
     public static func firstTime(paths: Paths) -> Double? {
@@ -517,11 +592,17 @@ public enum Track {
 
 /// Keeps the open minute and the open hour as samples arrive, and writes each when it ends. The app owns one
 /// and calls it from its sampling queue only.
+///
+/// It keeps the files it writes open, today's minutes and hours.jsonl, so the record goes on when the system's file
+/// table is full and no file can be opened. Each new day's file is opened when that day's first minute closes; if
+/// that open fails, the minute goes into the file still open, and readers find it by its time once the table frees.
 public final class Recorder: @unchecked Sendable {
     public let paths: Paths
     private var minute: Rollup?
     private var hour: Rollup?
     private var lastPrunedDay: String?
+    private var dayFile: (day: String, fd: Int32)?
+    private var hoursFD: Int32 = -1
 
     /// Resumes the hour in progress from the minutes already written, and writes any finished hours that are
     /// missing from hours.jsonl, such as the last hour before the app quit.
@@ -538,6 +619,37 @@ public final class Recorder: @unchecked Sendable {
         }
         hour = Track.total(Track.minutes(paths: paths, from: hourStart, to: t + 60).filter { $0.t < (t / 60).rounded(.down) * 60 })?
             .rebucketed(hourStart, 3600)
+        hoursFD = Track.openForAppend(paths.hours, paths: paths)
+        let today = Track.day(t)
+        let fd = Track.openForAppend(paths.minutes(day: today), paths: paths)
+        if fd >= 0 { dayFile = (today, fd) }
+    }
+
+    deinit {
+        if let d = dayFile { Darwin.close(d.fd) }
+        if hoursFD >= 0 { Darwin.close(hoursFD) }
+    }
+
+    /// Appends minutes to their day's file through the descriptor kept open.
+    private func writeMinute(_ m: Rollup) {
+        let day = Track.day(m.t)
+        if dayFile?.day != day {
+            let fd = Track.openForAppend(paths.minutes(day: day), paths: paths)
+            if fd >= 0 {
+                if let old = dayFile { Darwin.close(old.fd) }
+                dayFile = (day, fd)
+            }
+        }
+        let data = Track.lines([m])
+        if let d = dayFile, Track.write(data, to: d.fd) { return }
+        // No file open at all, as when the first open failed: try the plain way.
+        Track.append([m], to: paths.minutes(day: day), paths: paths)
+    }
+
+    private func writeHour(_ h: Rollup) {
+        if hoursFD < 0 { hoursFD = Track.openForAppend(paths.hours, paths: paths) }
+        if hoursFD >= 0, Track.write(Track.lines([h]), to: hoursFD) { return }
+        Track.append([h], to: paths.hours, paths: paths)
     }
 
     /// Adds one sample. Returns true when it closed a minute, which is then on disk.
@@ -568,13 +680,13 @@ public final class Recorder: @unchecked Sendable {
 
     private func close(_ m: Rollup) {
         let done = m.finishedMinute()
-        Track.append([done], to: paths.minutes(day: Track.day(done.t)), paths: paths)
+        writeMinute(done)
         let hourStart = (done.t / 3600).rounded(.down) * 3600
         if var h = hour, h.t == hourStart {
             h.merge(done)
             hour = h
         } else {
-            if let h = hour, h.t < hourStart { Track.append([h], to: paths.hours, paths: paths) }
+            if let h = hour, h.t < hourStart { writeHour(h) }
             hour = done.rebucketed(hourStart, 3600)
         }
         let today = Track.day(done.t)

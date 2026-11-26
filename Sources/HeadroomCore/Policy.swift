@@ -154,6 +154,8 @@ public enum Policy {
 public struct AlertEngine: Sendable {
     public enum Kind: String, Codable, Sendable {
         case crossing, repeated = "repeat", recovery, process
+        /// Open files past their line, and free disk under its line (MachineAlerts).
+        case files, disk
     }
 
     public struct Alert: Equatable, Sendable {

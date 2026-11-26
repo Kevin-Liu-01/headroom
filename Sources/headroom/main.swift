@@ -22,7 +22,8 @@ Usage:
   headroom episodes [RANGE] [--json]       The stretches at warning or critical, with their peaks and the
                                            sessions that held the most. RANGE defaults to 7d.
   headroom events [--follow] [-n N]        Print the app's log: starts, alerts, kills and settings.
-  headroom doctor                          Check the app, its files and a direct sample.
+  headroom doctor                          Check the app, its files and a direct sample. Exits 1 when the newest
+                                           sample is older than 10 minutes.
   headroom can-start --gb N [--label X]    For scripts: print the room a job of N GB would leave. Always exits 0;
                                            nothing in Headroom stops a job from starting.
   headroom wait --gb N [--timeout M]       Kept for old scripts: returns at once with exit 0.
@@ -130,6 +131,7 @@ func printStatus(_ d: StatusDocument) {
     }
     out("Free        \(s.system.freePercent)% (\(Format.gb(s.system.freeGB)) of \(Format.gb(s.system.totalGB)))")
     out("Swap        \(Format.gb(s.system.swapUsedGB)) used, compressed \(Format.gb(s.system.compressedGB)), pressure \(s.system.pressure.rawValue)")
+    if let m = s.machine { printMachine(m) }
     out("Leftovers   " + (s.leftovers.isEmpty ? "none" : "\(Leftovers.summary(s.leftovers)); headroom leftovers lists them"))
     if !d.reasons.isEmpty {
         out("")
@@ -162,6 +164,15 @@ func printStatus(_ d: StatusDocument) {
     }
     out("")
     out("Source: \(d.source == "app" ? "Headroom app" : "direct sample"), \(ago(d.updatedAt)).")
+}
+
+/// Open files, processes and disk, then the processes holding the most files.
+func printMachine(_ m: MachineStats, processes: Int? = nil) {
+    out("Files       \(MachineStats.count(m.openFiles)) open of \(MachineStats.count(m.maxFiles)) (\(Int(m.filesPercent.rounded()))%)")
+    out("Disk        \(Format.gb(m.diskFreeGB)) free of \(Format.gb(m.diskTotalGB))")
+    for h in m.holders {
+        out("  \(pad(MachineStats.count(h.fds), 9)) pid \(pad("\(h.pid)", 7)) \(pad(h.command, 40)) \(h.cwd ?? "")\(h.owner.map { "  job \($0)" } ?? "")")
+    }
 }
 
 // MARK: Leftovers
@@ -405,12 +416,20 @@ case "doctor":
         if !ok { problems += 1 }
         out("\(ok ? "ok  " : "warn") \(s)")
     }
-    if let (doc, mtime) = Store.readState(paths: paths) {
-        let age = Date().timeIntervalSince(mtime)
-        line(age <= 60, "state.json written \(Int(age)) s ago by \(doc.source == "app" ? "the app" : doc.source); level \(doc.level.rawValue)")
+    // The one check that matters most: is the app sampling? It fails after 10 minutes without a sample.
+    if let age = Track.lastSampleAge(paths: paths) {
+        let ok = age <= Track.staleAfter
+        line(ok, "newest sample \(Format.span(seconds: age)) ago" + (ok ? "" : "; the app is not sampling (the limit is \(Int(Track.staleAfter / 60)) min)"))
     } else {
-        line(false, "no state.json at \(paths.state.path); is the Headroom app running?")
+        line(false, "no sample yet in \(paths.dir.path); is the Headroom app running?")
     }
+    if let (doc, mtime) = Store.readState(paths: paths) {
+        out("info state.json written \(Format.span(seconds: Date().timeIntervalSince(mtime))) ago by \(doc.source == "app" ? "the app" : doc.source); level \(doc.level.rawValue)")
+    }
+    let agentPlist = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/com.kevinliu.headroom.plist")
+    out("info LaunchAgent com.kevinliu.headroom " + (FileManager.default.fileExists(atPath: agentPlist.path)
+        ? "is installed; launchd restarts the app when it quits"
+        : "is not installed; scripts/launch-agent.sh install keeps the app running"))
     let days = Track.minuteDays(paths: paths)
     if let first = days.first, let last = days.last {
         let bytes = days.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: paths.minutes(day: $1).path)[.size] as? NSNumber)?.intValue ?? 0) }
@@ -425,6 +444,7 @@ case "doctor":
     let sample = Sampler().sample()
     let ms = Int(Date().timeIntervalSince(t0) * 1000)
     line(true, "direct sample: \(sample.processCount) processes in \(ms) ms (\(sample.unreadableCount) owned by other users are not readable)")
+    if let m = sample.machine { printMachine(m) }
     for app in AgentApp.allCases {
         let t = sample.total(app)
         let n = sample.sessions(of: app).count

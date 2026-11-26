@@ -493,7 +493,10 @@ public final class BundleIDs: @unchecked Sendable {
         defer { lock.unlock() }
         if let hit = cache[bundlePath] { return hit.isEmpty ? nil : hit }
         let plist = URL(fileURLWithPath: bundlePath).appendingPathComponent("Contents/Info.plist")
-        let id = (NSDictionary(contentsOf: plist)?["CFBundleIdentifier"] as? String) ?? ""
+        let dict = NSDictionary(contentsOf: plist)
+        // A plist that is there but could not be read, as when the file table is full, is tried again next time.
+        if dict == nil, FileManager.default.fileExists(atPath: plist.path) { return nil }
+        let id = (dict?["CFBundleIdentifier"] as? String) ?? ""
         if cache.count > 2000 { cache.removeAll() }
         cache[bundlePath] = id
         return id.isEmpty ? nil : id
